@@ -420,7 +420,7 @@ async def test_google_login_redirect(monkeypatch, db_session):
     fake_google.authorize_redirect = AsyncMock(
         return_value=RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?state=fake_state_123", status_code=302)
     )
-    monkeypatch.setattr(oauth, "google", fake_google)
+    monkeypatch.setattr(oauth, "google", fake_google, raising=False)
 
     req = Request(
         {
@@ -451,7 +451,7 @@ async def test_google_callback_network_error_handled(monkeypatch, db_session):
 
     fake_google = AsyncMock()
     fake_google.authorize_access_token = AsyncMock(side_effect=httpx.ConnectTimeout("Connection timed out"))
-    monkeypatch.setattr(oauth, "google", fake_google)
+    monkeypatch.setattr(oauth, "google", fake_google, raising=False)
 
     req = Request(
         {
