@@ -11,8 +11,11 @@ from starlette.requests import Request
 from app.db import Base
 from app.main import (
     app,
+    dashboard,
     expenses_page,
+    invoice_detail,
     invoice_query,
+    invoices_page,
     owned_expense,
     owned_project,
     projects_page,
@@ -249,3 +252,59 @@ def test_projects_and_expenses_page_rendering(tmp_path):
         assert exp_resp.status_code == 200
         assert "王五" in exp_resp.body.decode()
         assert "300.00" in exp_resp.body.decode()
+
+
+def test_admin_can_view_projects_invoices_expenses_and_dashboard(tmp_path):
+    factory = _factory(tmp_path)
+    with factory() as db:
+        admin = User(username="admin", email="admin@example.com", role="admin")
+        db.add(admin)
+        db.flush()
+
+        proj = Project(owner_id=admin.id, name="管理员测试项目", budget=10000.0)
+        db.add(proj)
+        db.flush()
+
+        inv = Invoice(
+            owner_id=admin.id,
+            project_id=proj.id,
+            original_name="admin-inv.pdf",
+            stored_name="admin-inv.pdf",
+            sha256="admin-sha256-1",
+            total_amount=250.0,
+            seller_name="管理员测试商户",
+            status="verified",
+            source="upload",
+        )
+        exp = ExpenseItem(
+            owner_id=admin.id,
+            project_id=proj.id,
+            claimant="赵六",
+            expected_amount=150.0,
+            status="pending",
+            expense_date="2026-11-27",
+        )
+        db.add_all([inv, exp])
+        db.commit()
+
+        dash_html = dashboard(_request(admin, "/"), db=db).body.decode()
+        assert "管理员测试项目" in dash_html
+        assert "管理员测试商户" in dash_html
+
+        proj_html = projects_page(_request(admin, "/projects"), db=db).body.decode()
+        assert "管理员测试项目" in proj_html
+        assert "250.00" in proj_html
+        assert "150.00" in proj_html
+
+        inv_list_html = invoices_page(_request(admin, "/invoices"), db=db).body.decode()
+        assert "管理员测试项目" in inv_list_html
+        assert "管理员测试商户" in inv_list_html
+
+        inv_detail_html = invoice_detail(inv.id, _request(admin, f"/invoices/{inv.id}"), db=db).body.decode()
+        assert "管理员测试项目" in inv_detail_html
+        assert "赵六" in inv_detail_html
+
+        exp_html = expenses_page(_request(admin, "/expenses"), db=db).body.decode()
+        assert "管理员测试项目" in exp_html
+        assert "赵六" in exp_html
+        assert "管理员测试商户" in exp_html

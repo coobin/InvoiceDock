@@ -28,7 +28,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
@@ -421,6 +421,10 @@ def invoice_query(
     if source:
         query = query.where(Invoice.source == source)
     return query
+
+
+def owner_filter(column, user: User):
+    return column == user.id if user.role != "admin" else true()
 
 
 def owned_invoice(request: Request, db: Session, user: User, invoice_id: str) -> Invoice:
@@ -1360,9 +1364,9 @@ def _dashboard_job_logs(db: Session, user: User) -> list[JobLog]:
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request, db: Session = Depends(get_db)):
     user = require_page_user(request, db)
-    owned = Invoice.owner_id == user.id if user.role != "admin" else None
-    proj_owned = Project.owner_id == user.id if user.role != "admin" else None
-    exp_owned = ExpenseItem.owner_id == user.id if user.role != "admin" else None
+    owned = owner_filter(Invoice.owner_id, user)
+    proj_owned = owner_filter(Project.owner_id, user)
+    exp_owned = owner_filter(ExpenseItem.owner_id, user)
 
     total = db.scalar(select(func.count()).select_from(Invoice).where(owned)) or 0
     total_amount = db.scalar(select(func.coalesce(func.sum(Invoice.total_amount), 0.0)).where(owned)) or 0.0
@@ -1446,7 +1450,7 @@ def invoices_page(
     user = require_page_user(request, db)
     page = max(page, 1)
     per_page = 25
-    proj_owned = Project.owner_id == user.id if user.role != "admin" else None
+    proj_owned = owner_filter(Project.owner_id, user)
     projects = list(db.scalars(select(Project).where(Project.status == "active", proj_owned).order_by(Project.name.asc())).all())
     projects_map = {p.id: p for p in db.scalars(select(Project).where(proj_owned)).all()}
 
@@ -1483,8 +1487,8 @@ def invoice_detail(invoice_id: str, request: Request, db: Session = Depends(get_
     if duplicate and user.role != "admin" and duplicate.owner_id != user.id:
         duplicate = None
 
-    proj_owned = Project.owner_id == user.id if user.role != "admin" else None
-    exp_owned = ExpenseItem.owner_id == user.id if user.role != "admin" else None
+    proj_owned = owner_filter(Project.owner_id, user)
+    exp_owned = owner_filter(ExpenseItem.owner_id, user)
     projects = list(db.scalars(select(Project).where(Project.status == "active", proj_owned).order_by(Project.name.asc())).all())
     current_project = db.get(Project, invoice.project_id) if invoice.project_id else None
     reconciled_expense = db.scalar(select(ExpenseItem).where(ExpenseItem.reconciled_invoice_id == invoice.id))
@@ -2267,8 +2271,8 @@ def export_excel(
 ):
     user = require_page_user(request, db)
     items = list(db.scalars(invoice_query(q, status, source, project_id, user).order_by(Invoice.created_at.desc()).limit(10000)).all())
-    proj_owned = Project.owner_id == user.id if user.role != "admin" else None
-    exp_owned = ExpenseItem.owner_id == user.id if user.role != "admin" else None
+    proj_owned = owner_filter(Project.owner_id, user)
+    exp_owned = owner_filter(ExpenseItem.owner_id, user)
     projects_map = {p.id: p for p in db.scalars(select(Project).where(proj_owned)).all()}
 
     exp_query = select(ExpenseItem).where(exp_owned)
@@ -2566,9 +2570,9 @@ async def admin_disable_invite(
 @app.get("/projects", response_class=HTMLResponse)
 def projects_page(request: Request, db: Session = Depends(get_db)):
     user = require_page_user(request, db)
-    owned = Project.owner_id == user.id if user.role != "admin" else None
-    inv_owned = Invoice.owner_id == user.id if user.role != "admin" else None
-    exp_owned = ExpenseItem.owner_id == user.id if user.role != "admin" else None
+    owned = owner_filter(Project.owner_id, user)
+    inv_owned = owner_filter(Invoice.owner_id, user)
+    exp_owned = owner_filter(ExpenseItem.owner_id, user)
 
     projects = list(db.scalars(select(Project).where(owned).order_by(Project.status.asc(), Project.created_at.desc())).all())
     items = []
@@ -2718,9 +2722,9 @@ def expenses_page(
     user = require_page_user(request, db)
     page = max(page, 1)
     per_page = 25
-    owned = ExpenseItem.owner_id == user.id if user.role != "admin" else None
-    proj_owned = Project.owner_id == user.id if user.role != "admin" else None
-    inv_owned = Invoice.owner_id == user.id if user.role != "admin" else None
+    owned = owner_filter(ExpenseItem.owner_id, user)
+    proj_owned = owner_filter(Project.owner_id, user)
+    inv_owned = owner_filter(Invoice.owner_id, user)
 
     query = select(ExpenseItem).where(owned)
     if status:
