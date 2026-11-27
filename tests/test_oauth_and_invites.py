@@ -406,9 +406,11 @@ async def test_registration_with_invite_code(db_session, monkeypatch):
 @pytest.mark.asyncio
 async def test_google_login_redirect(monkeypatch, db_session):
     from unittest.mock import AsyncMock
+
     from starlette.requests import Request
     from starlette.responses import RedirectResponse
-    from app.main import SessionLocal, google_login, oauth
+
+    from app.main import google_login, oauth
 
     monkeypatch.setattr(main.settings, "google_client_id", "google-test-id")
     monkeypatch.setattr(main.settings, "google_client_secret", "google-test-secret")
@@ -437,9 +439,11 @@ async def test_google_login_redirect(monkeypatch, db_session):
 @pytest.mark.asyncio
 async def test_google_callback_network_error_handled(monkeypatch, db_session):
     from unittest.mock import AsyncMock
-    from starlette.requests import Request
-    from fastapi import BackgroundTasks
+
     import httpx
+    from fastapi import BackgroundTasks
+    from starlette.requests import Request
+
     from app.main import google_callback, oauth
 
     monkeypatch.setattr(main.settings, "google_client_id", "google-test-id")
