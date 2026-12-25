@@ -140,7 +140,9 @@ def test_notify_event_posts_expected_json(monkeypatch, db_session):
         "body": "user@example.com",
         "group": "InvoiceDock",
     }
+    assert isinstance(captured["client_kwargs"].pop("transport"), notification_service.CheckedTransport)
     assert captured["client_kwargs"] == {
+        "trust_env": False,
         "timeout": notification_service.REQUEST_TIMEOUT_SECONDS,
         "follow_redirects": False,
     }

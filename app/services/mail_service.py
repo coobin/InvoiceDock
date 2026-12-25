@@ -4,7 +4,10 @@ import email
 import imaplib
 import logging
 import re
+import socket
 import ssl
+import threading
+from datetime import timedelta
 from email.header import decode_header
 from email.message import Message
 from pathlib import Path
@@ -19,7 +22,11 @@ from app.db import SessionLocal
 from app.models import Invoice, JobLog, Mailbox, ProcessedEmail, utcnow
 from app.security import decrypt_secret
 from app.services.ingestion import ALLOWED_EXTENSIONS, extract_zip_candidates, ingest_bytes
-from app.services.network_security import validate_outbound_host, validate_outbound_url
+from app.services.network_security import (
+    CheckedTransport,
+    validate_outbound_host,
+    validate_outbound_url,
+)
 from app.services.settings_service import get_integrations
 from app.services.verifier import has_invoice_identity, process_invoice, provider_configured
 
@@ -43,23 +50,47 @@ def decode_mime_header(value: str | None) -> str:
     return "".join(pieces)
 
 
+def _mail_socket(host: str, port: int, timeout: float) -> socket.socket:
+    addresses = validate_outbound_host(host, port)
+    last_error = None
+    for address in sorted(addresses, key=lambda addr: addr.version):
+        try:
+            return socket.create_connection((str(address), port), timeout)
+        except OSError as exc:
+            last_error = exc
+    raise OSError("无法连接邮箱服务器") from last_error
+
+
+class _CheckedIMAP(imaplib.IMAP4):
+    def _create_socket(self, timeout):
+        return _mail_socket(self.host, self.port, timeout)
+
+
+class _CheckedIMAPSSL(imaplib.IMAP4_SSL):
+    def _create_socket(self, timeout):
+        sock = _mail_socket(self.host, self.port, timeout)
+        return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+
+
 def _connect(mailbox: Mailbox) -> imaplib.IMAP4:
-    validate_outbound_host(mailbox.host, mailbox.port)
     password = decrypt_secret(mailbox.password_encrypted)
     if not password:
         raise RuntimeError("邮箱密码无法解密，请重新保存邮箱配置")
     if mailbox.use_ssl:
-        client: imaplib.IMAP4 = imaplib.IMAP4_SSL(
+        client: imaplib.IMAP4 = _CheckedIMAPSSL(
             mailbox.host, mailbox.port, ssl_context=ssl.create_default_context(), timeout=25
         )
     else:
-        client = imaplib.IMAP4(mailbox.host, mailbox.port, timeout=25)
+        client = _CheckedIMAP(mailbox.host, mailbox.port, timeout=25)
         client.starttls(ssl_context=ssl.create_default_context())
-    client.login(mailbox.username, password)
-    status, _ = client.select(mailbox.folder, readonly=True)
-    if status != "OK":
-        client.logout()
-        raise RuntimeError(f"无法打开邮箱文件夹 {mailbox.folder}")
+    try:
+        client.login(mailbox.username, password)
+        status, _ = client.select(mailbox.folder, readonly=True)
+        if status != "OK":
+            raise RuntimeError("无法打开邮箱文件夹")
+    except Exception:
+        client.shutdown()
+        raise
     return client
 
 
@@ -102,7 +133,7 @@ def fetch_direct_invoice(url: str) -> tuple[str, bytes] | None:
     settings = get_settings()
     current = url.rstrip(".,);]}>\"")
     max_bytes = settings.max_upload_mb * 1024 * 1024
-    with httpx.Client(timeout=25.0, headers={"User-Agent": "InvoiceDock/0.1 invoice collector"}) as client:
+    with httpx.Client(timeout=25.0, transport=CheckedTransport(public_only=True), trust_env=False, headers={"User-Agent": "InvoiceDock/0.1 invoice collector"}) as client:
         for _ in range(5):
             _assert_public_url(current)
             with client.stream("GET", current) as response:
@@ -156,7 +187,7 @@ def _attachment_candidates(message: Message) -> list[tuple[str, bytes]]:
             try:
                 candidates.extend(extract_zip_candidates(payload))
             except Exception as exc:
-                logger.warning("Skipped unsafe or invalid zip attachment %s: %s", filename, exc)
+                logger.warning("Skipped zip attachment (%s)", type(exc).__name__)
     return candidates
 
 
@@ -269,40 +300,68 @@ def _latest_uid_values(search_data: list[bytes] | tuple[bytes, ...], limit: int)
     return values[-bounded_limit:] if bounded_limit else []
 
 
+_sync_lock = threading.Lock()
+_syncing: set[str] = set()
+
+
 def sync_mailbox(db: Session, mailbox: Mailbox) -> dict[str, int]:
-    client = _connect(mailbox)
+    key = mailbox.id
+    with _sync_lock:
+        if key in _syncing:
+            return {"scanned": 0, "imported": 0, "failed": 0}
+        _syncing.add(key)
+    try:
+        return _sync_inbox(db, mailbox)
+    finally:
+        with _sync_lock:
+            _syncing.discard(key)
+
+
+def _sync_inbox(db: Session, mailbox: Mailbox) -> dict[str, int]:
+    client = None
     imported = 0
     scanned = 0
     failed = 0
     max_uid = mailbox.last_uid
-    provider_ready = provider_configured(get_integrations(db, user_id=mailbox.created_by))
     try:
+        client = _connect(mailbox)
+        provider_ready = provider_configured(get_integrations(db, user_id=mailbox.created_by))
         start_uid = max(1, mailbox.last_uid + 1)
         status, data = client.uid("search", None, f"UID {start_uid}:*")
         if status != "OK":
             raise RuntimeError("邮箱 UID 搜索失败")
-        uid_values = _latest_uid_values(data, get_settings().mail_fetch_limit)
-        for uid_bytes in uid_values:
-            uid = int(uid_bytes)
-            max_uid = max(max_uid, uid)
-            if db.scalar(select(ProcessedEmail.id).where(ProcessedEmail.mailbox_id == mailbox.id, ProcessedEmail.uid == uid)):
+        limit = max(1, int(get_settings().mail_fetch_limit))
+        retries = db.scalars(
+            select(ProcessedEmail).where(
+                ProcessedEmail.mailbox_id == mailbox.id,
+                ProcessedEmail.status == "failed",
+                ProcessedEmail.next_retry_at <= utcnow(),
+            ).order_by(ProcessedEmail.next_retry_at).limit(max(1, limit // 4))
+        ).all()
+        # Preserve the initial bounded lookback. After that, page forward from
+        # the last persisted UID, including when the server returns UID gaps.
+        raw = _latest_uid_values(data, limit) if not max_uid else ((data[0] or b"").split() if data else [])
+        incoming = sorted({int(value) for value in raw if int(value) >= start_uid})
+        pending = list(dict.fromkeys([row.uid for row in retries] + incoming))
+        for uid in pending[:limit]:
+            record = db.scalar(select(ProcessedEmail).where(
+                ProcessedEmail.mailbox_id == mailbox.id, ProcessedEmail.uid == uid,
+            ))
+            if record is not None and record not in retries:
+                max_uid = max(max_uid, uid)
                 continue
+            if record is None:
+                record = ProcessedEmail(mailbox_id=mailbox.id, uid=uid, attempts=0)
             scanned += 1
-            status, fetched = client.uid("fetch", uid_bytes, "(RFC822)")
-            if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
-                failed += 1
-                continue
-            message = email.message_from_bytes(fetched[0][1])
-            subject = decode_mime_header(message.get("Subject"))
-            sender = decode_mime_header(message.get("From"))
-            record = ProcessedEmail(
-                mailbox_id=mailbox.id,
-                uid=uid,
-                message_id=str(message.get("Message-ID", ""))[:500],
-                subject=subject[:500],
-                sender=sender[:500],
-            )
             try:
+                status, fetched = client.uid("fetch", str(uid).encode("ascii"), "(RFC822)")
+                if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+                    raise RuntimeError("邮件读取失败")
+                message = email.message_from_bytes(fetched[0][1])
+                subject = decode_mime_header(message.get("Subject"))
+                record.subject = subject[:500]
+                record.sender = decode_mime_header(message.get("From"))[:500]
+                record.message_id = str(message.get("Message-ID", ""))[:500]
                 current_imported = 0
                 for filename, payload in _attachment_candidates(message):
                     invoice, created = ingest_bytes(
@@ -353,40 +412,69 @@ def sync_mailbox(db: Session, mailbox: Mailbox) -> dict[str, int]:
                                 continue
                             current_imported += 1
                     except Exception as exc:
-                        logger.info("Invoice link not imported (%s): %s", url, exc)
+                        logger.info("Invoice link skipped (%s)", type(exc).__name__)
                 imported += current_imported
                 record.imported_count = current_imported
                 record.status = "imported" if current_imported else "no_invoice"
+                record.error_message = ""
+                record.next_retry_at = None
             except Exception as exc:
+                db.rollback()
                 failed += 1
                 record.status = "failed"
-                record.error_message = str(exc)[:1000]
+                record.attempts += 1
+                record.error_message = "邮件处理失败，已保留重试记录"
+                record.next_retry_at = None
+                if record.attempts < 4 and not isinstance(exc, ValueError):
+                    record.next_retry_at = utcnow() + timedelta(minutes=10 * 3 ** (record.attempts - 1))
+            record.processed_at = utcnow()
             db.add(record)
+            # Each checkpoint advances together with the success or durable retry record.
+            max_uid = max(max_uid, uid)
+            mailbox.last_uid = max_uid
             db.commit()
         mailbox.last_uid = max_uid
         mailbox.last_sync_at = utcnow()
-        mailbox.last_error = ""
+        mailbox.sync_failures = 0
+        mailbox.next_sync_at = None
+        mailbox.last_error = f"{failed} 封邮件处理失败，请查看收取记录" if failed else ""
         db.add(JobLog(user_id=mailbox.created_by, event="mailbox.synced", message=f"{mailbox.name} 扫描 {scanned} 封，导入 {imported} 张", details={"mailbox_id": mailbox.id}))
         db.commit()
         return {"scanned": scanned, "imported": imported, "failed": failed}
     except Exception as exc:
-        mailbox.last_sync_at = utcnow()
-        mailbox.last_error = str(exc)[:1000]
-        db.add(JobLog(user_id=mailbox.created_by, level="error", event="mailbox.failed", message=f"{mailbox.name}: {exc}", details={"mailbox_id": mailbox.id}))
+        db.rollback()
+        mailbox.sync_failures += 1
+        delay = min(720, 30 * 2 ** min(5, mailbox.sync_failures - 1))
+        mailbox.next_sync_at = utcnow() + timedelta(minutes=delay)
+        if client is None and isinstance(exc, imaplib.IMAP4.error):
+            reason = "登录失败，请检查 IMAP 服务与邮箱授权码"
+        else:
+            reason = "收取失败，请检查网络、邮箱配置与服务状态"
+        mailbox.last_error = f"{reason}。{delay} 分钟后自动重试，也可立即收取。"
+        db.add(JobLog(
+            user_id=mailbox.created_by, level="error", event="mailbox.failed",
+            message=mailbox.last_error, details={"mailbox_id": mailbox.id},
+        ))
         db.commit()
-        raise
+        logger.warning("Mailbox sync delayed (%s)", type(exc).__name__)
+        return {"scanned": scanned, "imported": imported, "failed": failed + 1}
     finally:
-        try:
-            client.logout()
-        except Exception:
-            pass
+        if client is not None:
+            try:
+                client.logout()
+            except Exception:
+                pass
 
 
 def scan_all_mailboxes() -> None:
     with SessionLocal() as db:
-        mailboxes = list(db.scalars(select(Mailbox).where(Mailbox.enabled.is_(True))).all())
+        mailboxes = list(db.scalars(select(Mailbox).where(
+            Mailbox.enabled.is_(True),
+            Mailbox.next_sync_at.is_(None) | (Mailbox.next_sync_at <= utcnow()),
+        )).all())
         for mailbox in mailboxes:
             try:
                 sync_mailbox(db, mailbox)
-            except Exception:
-                logger.exception("Scheduled mailbox sync failed: %s", mailbox.id)
+            except Exception as exc:
+                db.rollback()
+                logger.error("Mailbox scheduler failed (%s)", type(exc).__name__)

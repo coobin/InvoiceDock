@@ -9,6 +9,27 @@
     <div class="mailbox-top"><span class="mail-glyph">@</span><div><h2>{{ item.name }}</h2><p>{{ item.username }}</p></div><span class="status {{ 'verified' if item.enabled else 'muted' }}">{{ '自动收取' if item.enabled else '已暂停' }}</span></div>
     <dl><div><dt>服务器</dt><dd>{{ item.host }}:{{ item.port }}</dd></div><div><dt>文件夹</dt><dd>{{ item.folder }}</dd></div><div><dt>游标 UID</dt><dd class="mono">{{ item.last_uid or '—' }}</dd></div><div><dt>上次收取</dt><dd>{{ item.last_sync_at.strftime('%m-%d %H:%M') if item.last_sync_at else '尚未收取' }}</dd></div></dl>
     {% if item.last_error %}<div class="mail-error">{{ item.last_error }}</div>{% endif %}
+    {% if failures.get(item.id) %}
+    <div class="mail-error">
+      {{ failures[item.id] }} 封邮件待处理。请检查附件格式和收取记录。
+      {% if item.created_by == user.id %}
+      <form action="/mailboxes/{{ item.id }}/retry" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+        <button class="text-button" type="submit">重试失败邮件</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endif %}
+    {% if item.created_by == user.id %}
+    <details>
+      <summary>更新授权码</summary>
+      <form action="/mailboxes/{{ item.id }}/credentials" class="stack-form" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+        <label>新授权码<input type="password" name="password" maxlength="1024" autocomplete="new-password" required></label>
+        <button class="button secondary small" type="submit">验证后保存</button>
+      </form>
+    </details>
+    {% endif %}
     <div class="card-actions">
       <form action="/mailboxes/{{ item.id }}/test" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}"><button class="button secondary small">测试连接</button></form>
       <form action="/mailboxes/{{ item.id }}/sync" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}"><button class="button primary small">立即收取</button></form>

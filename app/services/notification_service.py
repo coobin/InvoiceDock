@@ -9,7 +9,11 @@ from sqlalchemy.orm import Session
 
 from app.db import SessionLocal
 from app.models import JobLog
-from app.services.network_security import OutboundTargetError, validate_outbound_url
+from app.services.network_security import (
+    CheckedTransport,
+    OutboundTargetError,
+    validate_outbound_url,
+)
 from app.services.settings_service import as_bool, get_value, set_value
 
 BARK_URL_KEY = "bark_url"
@@ -176,7 +180,7 @@ def send_bark_notification(url: str, title: str, body: str) -> None:
         raise NotificationConfigurationError(str(exc)) from exc
     payload = {"title": str(title), "body": str(body), "group": "InvoiceDock"}
     try:
-        with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=False) as client:
+        with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=False, transport=CheckedTransport(), trust_env=False) as client:
             response = client.post(target, json=payload)
             response.raise_for_status()
     except httpx.HTTPStatusError as exc:

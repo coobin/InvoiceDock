@@ -26,7 +26,7 @@ from app.services.extractor import (
     image_to_jpeg_bytes,
     parse_invoice_fields,
 )
-from app.services.network_security import validate_outbound_url
+from app.services.network_security import CheckedTransport, validate_outbound_url
 from app.services.quota_service import (
     ProcessingCapacityError,
     processing_slot,
@@ -392,7 +392,7 @@ def extract_with_llm(text: str, preview_bytes: bytes | None, config: dict[str, s
     headers = {"Content-Type": "application/json"}
     if config.get("llm_api_key"):
         headers["Authorization"] = f"Bearer {config['llm_api_key']}"
-    with httpx.Client(timeout=120.0) as client:
+    with httpx.Client(timeout=120.0, transport=CheckedTransport(), trust_env=False) as client:
         response = client.post(target_url, headers=headers, json=request_body)
         response.raise_for_status()
         payload = response.json()

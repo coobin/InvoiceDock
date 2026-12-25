@@ -87,3 +87,43 @@ def test_member_integrations_only_show_tax_switch_and_llm(tmp_path):
         admin_html = integrations_page(_request(admin), db).body.decode()
         assert "税务发票云 · 识别查验" in admin_html
         assert "税务发票云 · 标准版" in admin_html
+
+
+def test_mailbox_retry_page_is_owner_scoped(tmp_path):
+    from app.main import mailboxes_page
+    from app.models import Mailbox, ProcessedEmail
+
+    with _factory(tmp_path)() as db:
+        member, other = User(username="self"), User(username="other")
+        db.add_all([member, other])
+        db.flush()
+        for owner in (member, other):
+            mailbox = Mailbox(
+                name=owner.username, host="mail.example.org", username=owner.username,
+                password_encrypted="stub", created_by=owner.id,
+            )
+            db.add(mailbox)
+            db.flush()
+            db.add(ProcessedEmail(mailbox_id=mailbox.id, uid=30, status="failed",
+                                  error_message="hidden error"))
+        db.commit()
+        page = mailboxes_page(_request(member, "/mailboxes"), db).body.decode()
+        assert "1 封邮件待处理" in page and "重试失败邮件" in page
+        assert "更新授权码" in page and "hidden error" not in page
+        assert mailbox.id not in page
+
+
+async def test_excess_batch_rejected_before_read_or_insert(tmp_path):
+    from fastapi import BackgroundTasks
+
+    from app.main import upload_submit
+
+    with _factory(tmp_path)() as db:
+        user = User(username="owner")
+        db.add(user)
+        db.commit()
+        request = _request(user, "/upload")
+        request.session["csrf_token"] = "batch"
+        response = await upload_submit(request, BackgroundTasks(), [None] * 51, "batch", db)
+        assert response.headers["location"] == "/upload"
+        assert "50" in request.session["flash"]["message"]

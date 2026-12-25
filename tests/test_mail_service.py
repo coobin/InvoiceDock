@@ -232,3 +232,79 @@ def test_mail_fetch_limit_keeps_newest_matching_uids():
     assert selected[0] == b"51"
     assert selected[-1] == b"150"
     assert len(selected) == 100
+
+
+def _configured_mailbox(db):
+    from app.models import Mailbox
+
+    user = User(username="owner", email="owner@example.com")
+    db.add(user)
+    db.flush()
+    mailbox = Mailbox(
+        name="inbox", host="mail.example.com", username="owner",
+        password_encrypted="stub", created_by=user.id, last_uid=9,
+    )
+    db.add(mailbox)
+    db.commit()
+    return mailbox
+
+
+def test_login_error_is_visible_sanitized_and_backs_off(session_factory, monkeypatch):
+    import imaplib
+
+    from app.models import Mailbox
+
+    calls = []
+
+    def refused(mailbox):
+        calls.append(mailbox.id)
+        raise imaplib.IMAP4.error("login rejected secret_example")
+
+    monkeypatch.setattr(mail_service, "SessionLocal", session_factory)
+    monkeypatch.setattr(mail_service, "_connect", refused)
+    with session_factory() as db:
+        key = _configured_mailbox(db).id
+    mail_service.scan_all_mailboxes()
+    mail_service.scan_all_mailboxes()
+    with session_factory() as db:
+        box = db.get(Mailbox, key)
+        assert "授权码" in box.last_error and "secret_example" not in box.last_error
+        assert box.next_sync_at is not None and box.last_uid == 9
+        assert box.last_sync_at is None and calls == [key]
+
+
+def test_incremental_sync_paginates_oldest_and_retries_failed_uid_only(
+    session_factory, monkeypatch
+):
+    from app.models import ProcessedEmail, utcnow
+
+    class MailboxServer:
+        seen = []
+
+        def uid(self, action, value, arg):
+            if action == "search":
+                return "OK", [b"9 12 17 30"]
+            self.seen.append(int(value))
+            if self.seen == [12]:
+                return "NO", []
+            return "OK", [(b"", b"Subject: Synthetic\r\n\r\nBody")]
+
+        def logout(self):
+            pass
+
+    server = MailboxServer()
+    monkeypatch.setattr(mail_service, "_connect", lambda _: server)
+    monkeypatch.setattr(mail_service, "get_settings", lambda: SimpleNamespace(mail_fetch_limit=2))
+    with session_factory() as db:
+        box = _configured_mailbox(db)
+        result = mail_service.sync_mailbox(db, box)
+        assert server.seen == [12, 17]
+        assert result["failed"] == 1
+        row = db.query(ProcessedEmail).filter_by(mailbox_id=box.id, uid=12).one()
+        assert row.status == "failed" and row.next_retry_at
+        row.next_retry_at = utcnow()
+        db.commit()
+        mail_service.sync_mailbox(db, box)
+        assert server.seen == [12, 17, 12, 30]
+        assert row.status == "no_invoice" and row.next_retry_at is None
+        assert box.last_uid == 30

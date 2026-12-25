@@ -235,6 +235,14 @@ def init_db() -> None:
         _migrate_sqlite_tenant_isolation()
     # 轻量迁移：为已有 invoices 表补充 title_warning 列（新库由 create_all 直接创建）
     with engine.begin() as conn:
+        for table, fields in {
+            "processed_emails": {"attempts": "INTEGER NOT NULL DEFAULT 0", "next_retry_at": "DATETIME"},
+            "mailboxes": {"sync_failures": "INTEGER NOT NULL DEFAULT 0", "next_sync_at": "DATETIME"},
+        }.items():
+            present = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+            for name, ddl in fields.items():
+                if name not in present:
+                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
         user_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(users)")}
         if "session_version" not in user_columns:
             conn.exec_driver_sql(

@@ -143,6 +143,8 @@ class Mailbox(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     last_uid: Mapped[int] = mapped_column(Integer, default=0)
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    sync_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    next_sync_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_error: Mapped[str] = mapped_column(Text, default="")
     created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -161,6 +163,8 @@ class ProcessedEmail(Base):
     status: Mapped[str] = mapped_column(String(30), default="processed")
     imported_count: Mapped[int] = mapped_column(Integer, default=0)
     error_message: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     processed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

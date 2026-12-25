@@ -76,3 +76,20 @@ def test_credentials_in_url_are_rejected(monkeypatch):
     )
     with pytest.raises(network_security.OutboundTargetError, match="用户名或密码"):
         network_security.validate_outbound_url("https://user:secret@example.com/v1")
+
+
+def test_checked_http_request_keeps_host_and_tls_name(monkeypatch):
+    import httpx
+
+    captured = []
+
+    def send(self, request):
+        captured.append((request.url.host, request.headers["host"], request.extensions["sni_hostname"]))
+        return httpx.Response(200, content=b"ok")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(network_security.socket, "getaddrinfo", lambda *a, **kw: _dns("8.8.8.8"))
+    with httpx.Client(transport=network_security.CheckedTransport()) as client:
+        response = client.get("https://invoice.example.org:8443/receipt")
+        assert response.url.host == "invoice.example.org"
+    assert captured == [("8.8.8.8", "invoice.example.org:8443", "invoice.example.org")]

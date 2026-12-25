@@ -47,6 +47,7 @@ from app.models import (
     JobLog,
     Mailbox,
     OAuthState,
+    ProcessedEmail,
     Project,
     User,
     UserPasskey,
@@ -1554,7 +1555,10 @@ async def upload_submit(
     duplicates = 0
     errors: list[str] = []
     limit = settings.max_upload_mb * 1024 * 1024
-    for upload in files[:50]:
+    if len(files) > 50:
+        flash(request, "单次最多上传 50 个文件，本批尚未导入，请分批提交", "error")
+        return RedirectResponse("/upload", status_code=303)
+    for upload in files:
         data = await upload.read(limit + 1)
         name = upload.filename or "invoice"
         if len(data) > limit:
@@ -1848,7 +1852,16 @@ def mailboxes_page(request: Request, db: Session = Depends(get_db)):
     if user.role != "admin":
         query = query.where(Mailbox.created_by == user.id)
     items = list(db.scalars(query.order_by(Mailbox.created_at.desc())).all())
-    return templates.TemplateResponse(request, "mailboxes.html", context(request, user, page="mailboxes", items=items))
+    failures = dict(db.execute(
+        select(ProcessedEmail.mailbox_id, func.count(ProcessedEmail.id))
+        .where(
+            ProcessedEmail.mailbox_id.in_([item.id for item in items]),
+            ProcessedEmail.status == "failed",
+        ).group_by(ProcessedEmail.mailbox_id)
+    ).all())
+    return templates.TemplateResponse(
+        request, "mailboxes.html", context(request, user, page="mailboxes", items=items, failures=failures)
+    )
 
 
 @app.post("/mailboxes")
@@ -1906,8 +1919,66 @@ async def mailbox_test(mailbox_id: str, request: Request, db: Session = Depends(
         result = test_mailbox(mailbox)
         flash(request, f"连接成功：{result}")
         record_audit(db, request, user, "mailbox.test", "mailbox", mailbox.id, {"success": True})
-    except Exception as exc:
-        flash(request, f"连接失败：{exc}", "error")
+    except Exception:
+        flash(request, "连接失败，请核对服务器、IMAP 开关和授权码", "error")
+    return RedirectResponse("/mailboxes", status_code=303)
+
+
+@app.post("/mailboxes/{mailbox_id}/credentials")
+async def mailbox_credentials(mailbox_id: str, request: Request, db: Session = Depends(get_db)):
+    from starlette.concurrency import run_in_threadpool
+
+    user = require_page_user(request, db)
+    form = await request.form()
+    validate_csrf(request, str(form.get("csrf_token", "")))
+    box = owned_mailbox(request, db, user, mailbox_id)
+    if box.created_by != user.id:
+        raise HTTPException(status_code=403, detail="仅邮箱所有者可更新授权码")
+    password = str(form.get("password", ""))
+    if not password or len(password) > 1024:
+        raise HTTPException(status_code=400, detail="请填写有效的邮箱授权码")
+    if throttle_limit(f"mailbox-test:{user.id}", 10, 900):
+        raise HTTPException(status_code=429, detail="操作过于频繁，请稍后再试")
+    candidate = Mailbox(
+        host=box.host, port=box.port, username=box.username, use_ssl=box.use_ssl,
+        folder=box.folder, password_encrypted=encrypt_secret(password),
+    )
+    try:
+        await run_in_threadpool(test_mailbox, candidate)
+    except Exception:
+        flash(request, "连接验证失败，已保留原授权码。请核对邮箱的 IMAP 设置。", "error")
+        return RedirectResponse("/mailboxes", status_code=303)
+    box.password_encrypted = candidate.password_encrypted
+    box.sync_failures = 0
+    box.next_sync_at = None
+    box.last_error = ""
+    record_audit(db, request, user, "mailbox.credentials_updated", "mailbox", box.id)
+    flash(request, "连接验证通过，已更新授权码并保留原收取进度")
+    return RedirectResponse("/mailboxes", status_code=303)
+
+
+@app.post("/mailboxes/{mailbox_id}/retry")
+async def retry_failed_mail(
+    mailbox_id: str, request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db),
+):
+    user = require_page_user(request, db)
+    form = await request.form()
+    validate_csrf(request, str(form.get("csrf_token", "")))
+    box = owned_mailbox(request, db, user, mailbox_id)
+    if box.created_by != user.id:
+        raise HTTPException(status_code=403, detail="仅邮箱所有者可重试")
+    if throttle_limit(f"mailbox-sync:{user.id}", 10, 900):
+        raise HTTPException(status_code=429, detail="操作过于频繁，请稍后再试")
+    rows = db.scalars(select(ProcessedEmail).where(
+        ProcessedEmail.mailbox_id == box.id,
+        ProcessedEmail.status == "failed",
+    ).order_by(ProcessedEmail.uid).limit(max(1, settings.mail_fetch_limit // 4))).all()
+    for row in rows:
+        row.next_retry_at = utcnow()
+    if rows:
+        record_audit(db, request, user, "mailbox.retry", "mailbox", box.id, {"count": len(rows)})
+        background_tasks.add_task(sync_mailbox_task, box.id)
+    flash(request, f"已安排重试 {len(rows)} 封失败邮件")
     return RedirectResponse("/mailboxes", status_code=303)
 
 

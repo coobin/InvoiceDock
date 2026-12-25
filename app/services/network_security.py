@@ -12,6 +12,8 @@ from ipaddress import (
 )
 from urllib.parse import urlsplit
 
+import httpx
+
 from app.config import get_settings
 
 
@@ -158,3 +160,33 @@ def validate_outbound_url(
         raise OutboundTargetError("外连地址不能包含用户名或密码")
     validate_outbound_host(parsed.hostname, port or (443 if scheme == "https" else 80))
     return value
+
+
+class CheckedTransport(httpx.HTTPTransport):
+    """Use the vetted address for the TCP connection, keeping the origin for TLS."""
+
+    def __init__(self, *, public_only: bool = False) -> None:
+        # Two different origins can share an IP, so never reuse an IP-keyed connection.
+        super().__init__(trust_env=False, limits=httpx.Limits(max_keepalive_connections=0))
+        self.public_only = public_only
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if url.scheme not in {"http", "https"} or url.userinfo:
+            raise OutboundTargetError("外连地址不受支持")
+        host = url.raw_host.decode("ascii")
+        addresses = validate_outbound_host(host, url.port or (443 if url.scheme == "https" else 80))
+        if self.public_only and not all(
+            all(addr.is_global and not addr.is_multicast for addr in _embedded_addresses(ip))
+            for ip in addresses
+        ):
+            raise OutboundTargetError("邮件下载仅允许公网地址")
+        ip = min(addresses, key=lambda addr: addr.version)
+        pinned = httpx.Request(
+            method=request.method,
+            url=url.copy_with(host=str(ip)),
+            headers=request.headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": host},
+        )
+        return super().handle_request(pinned)
