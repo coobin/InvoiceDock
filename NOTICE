@@ -18,3 +18,9 @@ from repositories that lacked a usable license or no longer exposed their source
 
 See docs/RESEARCH.md for links, the comparison, and implementation decisions.
 
+
+Image handling uses pyvips (MIT) and dynamically linked libvips via
+pyvips-binary (LGPL-3.0-or-later) for bounded JPEG/PNG decoding, OCR input,
+previews and print conversion. The packages are unmodified and replaceable.
+Source and license notices: https://github.com/libvips/pyvips and
+https://github.com/libvips/pyvips-binary.

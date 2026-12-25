@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import zipfile
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import pypdfium2 as pdfium
-import pytesseract
+import pyvips
 from defusedxml import ElementTree as SafeET
-from PIL import Image
 from pypdf import PdfReader
 
 from app.config import get_settings
@@ -43,14 +43,69 @@ def extract_pdf_text(path: Path) -> str:
     return "\n".join((page.extract_text() or "") for page in reader.pages[:8])
 
 
-def render_first_page(path: Path, scale: float = 2.2) -> Image.Image:
+MAX_IMAGE_PIXELS = 32_000_000
+
+
+def _check_dimensions(width: int, height: int) -> None:
+    if min(width, height) < 1 or max(width, height) > 32768 or width * height > MAX_IMAGE_PIXELS:
+        raise ValueError("票面像素尺寸超出限制")
+
+
+def load_image(path: Path) -> pyvips.Image:
+    # Use only the two decoders permitted by ingestion. Never autodetect a
+    # loader from an untrusted filename or allow references to other files.
+    data = path.read_bytes()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        image = pyvips.Image.pngload_buffer(data)
+    elif data.startswith(b"\xff\xd8\xff"):
+        image = pyvips.Image.jpegload_buffer(data)
+        if MAX_IMAGE_PIXELS < image.width * image.height <= MAX_IMAGE_PIXELS * 4:
+            # DCT downsampling avoids expanding the original full-resolution
+            # pixels for long receipts. Only the derived image is reduced.
+            image = pyvips.Image.jpegload_buffer(data, shrink=2)
+    else:
+        raise ValueError("图片格式不受支持")
+    _check_dimensions(image.width, image.height)
+    image = image.colourspace("srgb")
+    if image.hasalpha():
+        image = image.flatten(background=[255, 255, 255])
+    return image
+
+
+def _ocr(image: pyvips.Image) -> str:
+    side = max(image.width, image.height)
+    if side > 3200:
+        image = image.resize(3200 / side)
+    env = {
+        key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "TMPDIR")
+        if key in os.environ
+    }
+    result = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "chi_sim+eng"],
+        input=image.pngsave_buffer(strip=True),
+        env={**env, "OMP_THREAD_LIMIT": "1"},
+        capture_output=True,
+        check=True,
+        timeout=45,
+    )
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def render_first_page(path: Path, scale: float = 2.2) -> pyvips.Image:
     document = pdfium.PdfDocument(str(path))
     try:
         page = document[0]
         try:
-            bitmap = page.render(scale=scale)
+            _check_dimensions(int(page.get_width() * scale) + 1, int(page.get_height() * scale) + 1)
+            bitmap = page.render(scale=scale, rev_byteorder=True, prefer_bgrx=True)
             try:
-                return bitmap.to_pil().convert("RGB")
+                if bitmap.mode not in {"RGBX", "RGBA"} or bitmap.stride != 4 * bitmap.width:
+                    raise ValueError("PDF 预览像素格式异常")
+                # Copy before closing PDFium's buffer. libvips evaluates lazily.
+                pixels = pyvips.Image.new_from_memory(
+                    bytes(bitmap.buffer), bitmap.width, bitmap.height, 4, "uchar"
+                )
+                return pixels.extract_band(0, n=3).copy(interpretation="srgb")
             finally:
                 bitmap.close()
         finally:
@@ -118,17 +173,17 @@ def extract_ofd_text(path: Path) -> tuple[str, dict[str, str]]:
     return "\n".join(parts), pairs
 
 
-def extract_document(path: Path, mime_type: str) -> tuple[str, dict[str, str], Image.Image | None]:
+def extract_document(path: Path, mime_type: str) -> tuple[str, dict[str, str], pyvips.Image | None]:
     structured: dict[str, str] = {}
-    preview: Image.Image | None = None
+    preview: pyvips.Image | None = None
     if mime_type == "application/pdf":
         text = extract_pdf_text(path)
         preview = render_first_page(path)
         if len(re.sub(r"\s", "", text)) < 80:
-            text = pytesseract.image_to_string(preview, lang="chi_sim+eng")
+            text = _ocr(preview)
     elif mime_type.startswith("image/"):
-        preview = Image.open(path).convert("RGB")
-        text = pytesseract.image_to_string(preview, lang="chi_sim+eng")
+        preview = load_image(path)
+        text = _ocr(preview)
     elif mime_type in {"application/xml", "text/xml"}:
         text, structured = extract_xml_text(path.read_bytes())
     elif mime_type == "application/ofd":
@@ -240,9 +295,8 @@ def categorize(text: str, seller: str = "") -> str:
     return "未分类"
 
 
-def image_to_jpeg_bytes(image: Image.Image, max_side: int = 2200) -> bytes:
-    copy = image.copy()
-    copy.thumbnail((max_side, max_side))
-    buffer = BytesIO()
-    copy.save(buffer, format="JPEG", quality=88, optimize=True)
-    return buffer.getvalue()
+def image_to_jpeg_bytes(image: pyvips.Image, max_side: int = 2200) -> bytes:
+    side = max(image.width, image.height)
+    if side > max_side:
+        image = image.resize(max_side / side)
+    return image.jpegsave_buffer(Q=88, strip=True, optimize_coding=True)

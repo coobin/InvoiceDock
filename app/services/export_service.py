@@ -4,15 +4,15 @@ import re
 from io import BytesIO
 from pathlib import Path
 
+import pypdfium2 as pdfium
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
-from PIL import Image
 from pypdf import PageObject, PdfReader, PdfWriter, Transformation
 from pypdf.generic import NameObject, RectangleObject
 
 from app.config import get_settings
 from app.models import ExpenseItem, Invoice, Project
-from app.services.extractor import render_first_page
+from app.services.extractor import image_to_jpeg_bytes, load_image, render_first_page
 
 A4_WIDTH = 595.28
 A4_HEIGHT = 841.89
@@ -41,9 +41,20 @@ def _reader_for_invoice(invoice: Invoice) -> PdfReader:
     if invoice.mime_type == "application/pdf":
         return PdfReader(str(path))
     if invoice.mime_type.startswith("image/"):
-        image = Image.open(path).convert("RGB")
+        image = load_image(path)
         buffer = BytesIO()
-        image.save(buffer, "PDF", resolution=150.0)
+        document = pdfium.PdfDocument.new()
+        try:
+            width, height = image.width * 72 / 150, image.height * 72 / 150
+            page = document.new_page(width, height)
+            photo = pdfium.PdfImage.new(document)
+            photo.load_jpeg(BytesIO(image.jpegsave_buffer(Q=95, strip=True)), inline=True)
+            photo.set_matrix(pdfium.PdfMatrix().scale(width, height))
+            page.insert_obj(photo)
+            page.gen_content()
+            document.save(buffer)
+        finally:
+            document.close()
         buffer.seek(0)
         return PdfReader(buffer)
     raise ValueError(f"{invoice.original_name} 不是可排版的 PDF 或图片")
@@ -223,12 +234,11 @@ def make_preview(invoice: Invoice) -> Path | None:
         if invoice.mime_type == "application/pdf":
             image = render_first_page(source, scale=1.4)
         elif invoice.mime_type.startswith("image/"):
-            image = Image.open(source).convert("RGB")
+            image = load_image(source)
         else:
             return None
-        image.thumbnail((1200, 1200))
         target.parent.mkdir(parents=True, exist_ok=True)
-        image.save(target, format="JPEG", quality=82, optimize=True)
+        target.write_bytes(image_to_jpeg_bytes(image, max_side=1200))
         return target
     except Exception:
         return None

@@ -2,8 +2,8 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
+import pyvips
 from openpyxl import load_workbook
-from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Text
 
@@ -20,7 +20,7 @@ class TemporarySettings:
 def test_print_pdf_places_two_invoices_on_one_a4_page(tmp_path, monkeypatch):
     monkeypatch.setattr(export_service, "get_settings", lambda: TemporarySettings(tmp_path))
     image_path = tmp_path / "sample.jpg"
-    Image.new("RGB", (1000, 600), "white").save(image_path)
+    image_path.write_bytes(pyvips.Image.black(1000, 600, bands=3).jpegsave_buffer())
     invoices = [
         Invoice(original_name=f"sample-{index}.jpg", stored_name="sample.jpg", mime_type="image/jpeg", file_size=1, sha256=str(index))
         for index in range(2)
@@ -35,7 +35,7 @@ def test_print_pdf_places_two_invoices_on_one_a4_page(tmp_path, monkeypatch):
 def test_print_pdf_places_four_invoices_on_landscape_a4(tmp_path, monkeypatch):
     monkeypatch.setattr(export_service, "get_settings", lambda: TemporarySettings(tmp_path))
     image_path = tmp_path / "sample.jpg"
-    Image.new("RGB", (1000, 600), "white").save(image_path)
+    image_path.write_bytes(pyvips.Image.black(1000, 600, bands=3).jpegsave_buffer())
     invoices = [
         Invoice(original_name=f"sample-{index}.jpg", stored_name="sample.jpg", mime_type="image/jpeg", file_size=1, sha256=str(index))
         for index in range(4)
@@ -115,3 +115,17 @@ def test_workbook_escapes_formula_injection_and_illegal_control_characters():
     assert sheet["I2"].value == "safe  buyer"
     assert sheet["Q2"].data_type != "f"
     assert sheet["Q2"].value.startswith("'=")
+
+
+def test_pdf_preview_renders_rgb_without_touching_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(export_service, "get_settings", lambda: TemporarySettings(tmp_path))
+    path = tmp_path / "test.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=600, height=400)
+    writer.write(str(path))
+    source = path.read_bytes()
+    invoice = Invoice(id="example", stored_name=path.name, mime_type="application/pdf")
+    preview = export_service.make_preview(invoice)
+    rendered = pyvips.Image.jpegload_buffer(preview.read_bytes())
+    assert (rendered.width, rendered.height, rendered.bands) == (840, 560, 3)
+    assert path.read_bytes() == source

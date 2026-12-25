@@ -93,3 +93,38 @@ def test_extract_ofd_rejects_excessive_uncompressed_size(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="解压后大小"):
         extract_ofd_text(path)
+
+
+def test_constrained_image_preview_and_ocr(tmp_path, monkeypatch):
+    import subprocess
+
+    import pyvips
+
+    from app.services.extractor import extract_document, image_to_jpeg_bytes
+
+    def read_using_tesseract(args, **kwargs):
+        assert args[:3] == ["tesseract", "stdin", "stdout"]
+        assert 0 < kwargs["timeout"] <= 60
+        assert kwargs["input"].startswith(b"\x89PNG")
+        return subprocess.CompletedProcess(args, 0, stdout=b"Invoice 42")
+
+    monkeypatch.setattr(subprocess, "run", read_using_tesseract)
+    path = tmp_path / "input.png"
+    source = pyvips.Image.black(120, 60, bands=4).pngsave_buffer()
+    path.write_bytes(source)
+    text, _, preview = extract_document(path, "image/png")
+    assert text == "Invoice 42"
+    jpeg = pyvips.Image.jpegload_buffer(image_to_jpeg_bytes(preview, 80))
+    assert (jpeg.width, jpeg.height, jpeg.bands) == (80, 40, 3)
+    assert path.read_bytes() == source
+
+
+def test_long_jpeg_downscales_during_decode_without_rewriting(tmp_path):
+    import pyvips
+
+    path = tmp_path / "long.jpg"
+    source = pyvips.Image.black(2048, 16000, bands=3).jpegsave_buffer()
+    path.write_bytes(source)
+    image = extractor.load_image(path)
+    assert (image.width, image.height) == (1024, 8000)
+    assert path.read_bytes() == source
