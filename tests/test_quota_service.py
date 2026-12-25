@@ -109,3 +109,15 @@ def test_user_storage_limit_counts_owned_invoice_bytes(db_session):
     quota_service.assert_user_storage_available(db_session, user.id, 5)
     with pytest.raises(quota_service.ResourceLimitError, match="存储空间"):
         quota_service.assert_user_storage_available(db_session, user.id, 6)
+
+
+def test_shared_daily_budget_keeps_per_user_limit_and_resets(db_session, monkeypatch):
+    first, second = _user(db_session, "first"), _user(db_session, "second")
+    monkeypatch.setattr(
+        quota_service, "get_settings", lambda: SimpleNamespace(max_daily_tax_verifications=2)
+    )
+    assert quota_service.reserve_tax_verification(db_session, first.id, "2026-08-12")[0]
+    assert quota_service.reserve_tax_verification(db_session, second.id, "2026-08-12")[0]
+    assert not quota_service.reserve_tax_verification(db_session, first.id, "2026-08-12")[0]
+    assert quota_service.get_tax_verify_usage(db_session, first.id, "2026-08-12") == 1
+    assert quota_service.reserve_tax_verification(db_session, first.id, "2026-08-13")[0]

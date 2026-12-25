@@ -4,7 +4,7 @@ import secrets
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.orm import Session
 
 from app import config
@@ -23,7 +23,7 @@ def is_invite_code_required() -> bool:
     return config.get_settings().invite_required
 
 
-def validate_and_consume_invite_code(db: Session, code_str: str) -> tuple[bool, str]:
+def validate_and_consume_invite_code(db: Session, code_str: str, *, commit: bool = True) -> tuple[bool, str]:
     """验证并消耗一个邀请码。
 
     返回值：(是否有效, 提示信息或消耗来源)。
@@ -74,12 +74,27 @@ def validate_and_consume_invite_code(db: Session, code_str: str) -> tuple[bool, 
         db.commit()
         return False, "邀请码已达最大使用次数"
 
-    # 消耗并更新计数
-    invite.used_count += 1
-    if invite.max_uses != -1 and invite.used_count >= invite.max_uses:
-        invite.status = "depleted"
-    db.commit()
-
+    used = InviteCode.used_count + 1
+    changed = db.execute(
+        update(InviteCode)
+        .where(
+            InviteCode.id == invite.id,
+            InviteCode.status == "active",
+            or_(InviteCode.expires_at.is_(None), InviteCode.expires_at > now),
+            or_(InviteCode.max_uses == -1, InviteCode.used_count < InviteCode.max_uses),
+        )
+        .values(
+            used_count=used,
+            status=case((used == InviteCode.max_uses, "depleted"), else_="active"),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if not changed.rowcount:
+        db.rollback()
+        return False, "邀请码已失效或已达最大使用次数"
+    db.refresh(invite)
+    if commit:
+        db.commit()
     return True, f"db:{invite.id}"
 
 

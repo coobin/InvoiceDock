@@ -11,6 +11,7 @@
 {% if is_admin %}
 <section class="integration-card quota-card">
   <div class="integration-head"><div class="integration-number">限</div><div><span class="eyebrow">DAILY QUOTA</span><h2>税务验票每日上限</h2><p>限制每个用户每天实际调用税务发票云的次数，防止公共注册用户过量消耗查验额度。</p></div><span class="status verified">每人 {{ tax_verify_daily_limit }} 次</span></div>
+  <p class="{{ 'mail-error' if tax_budget[1] and tax_budget[0] * 5 >= tax_budget[1] * 4 else 'muted' }}">今日全站已用 {{ tax_budget[0] }}{% if tax_budget[1] %} / {{ tax_budget[1] }}{% endif %} 次{% if tax_budget[1] and tax_budget[0] * 5 >= tax_budget[1] * 4 %}，请留意剩余额度{% endif %}</p>
   <form action="/integrations/tax-verification-limit" method="post" class="quota-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
     <label>每用户每日上限<input type="number" name="tax_verify_daily_limit" value="{{ tax_verify_daily_limit }}" min="1" max="10000" step="1" required><small>按实际发票云请求计数；失败请求也计数，同日缓存命中不计数。</small></label>

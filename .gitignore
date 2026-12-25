@@ -12,3 +12,8 @@ build/
 *.egg-info/
 uv.lock
 
+
+.env.*
+!.env.example
+backups/
+audit.md

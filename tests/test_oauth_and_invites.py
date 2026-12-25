@@ -153,27 +153,40 @@ def test_oauth_user_for_provider_new_user(db_session):
     assert user2.id == user.id
 
 
-def test_oauth_user_binds_existing_local_user(db_session):
+@pytest.mark.parametrize("role", ["member", "admin"])
+def test_oauth_does_not_auto_bind_local_user(db_session, role):
     local = User(
         username="localuser",
         email="alice@example.com",
         display_name="Alice L",
         password_hash=hash_password("Password123!456"),
-        role="member",
+        role=role,
     )
     db_session.add(local)
     db_session.commit()
+    with pytest.raises(OAuthLoginDenied, match="原登录方式"):
+        _oauth_user_for_provider(db_session, "google", "goog-789", "alice@example.com", "Alice")
+    db_session.refresh(local)
+    assert local.oidc_subject is None
+    assert local.password_hash and local.role == role
 
-    user, created = _oauth_user_for_provider(
-        db=db_session,
-        provider="google",
-        subject_id="goog-789",
-        email="alice@example.com",
-        name="Alice Google",
-    )
-    assert created is False
-    assert user.id == local.id
-    assert user.oidc_subject == "google|goog-789"
+
+@pytest.mark.parametrize("closed,invites", [(True, False), (False, True)])
+def test_existing_oauth_accounts_keep_access_with_new_registration_gate(
+    db_session, monkeypatch, closed, invites
+):
+    from app.main import settings
+
+    account = User(username="existing", email="saved@example.com", oidc_subject="google|123")
+    db_session.add(account)
+    db_session.commit()
+    monkeypatch.setattr(settings, "registration_enabled", not closed)
+    monkeypatch.setattr(settings, "registration_invite_required", invites)
+    with pytest.raises(OAuthLoginDenied) as denied:
+        _oauth_user_for_provider(db_session, "github", "234", "new@example.com", "New")
+    assert denied.value.reason in {"registration_closed", "invite_required"}
+    user, created = _oauth_user_for_provider(db_session, "google", "123", None, "Saved")
+    assert user.id == account.id and not created
 
 
 def test_oauth_user_denies_conflict_and_inactive(db_session):

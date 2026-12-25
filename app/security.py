@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import re
@@ -16,12 +15,13 @@ from typing import Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from fastapi import HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.key_rotation import credential_key, previous_key
 from app.models import AuditLog, User
 
 password_hasher = PasswordHasher()
@@ -274,8 +274,7 @@ def verify_password(password: str, password_hash: str | None) -> bool:
 
 
 def _fernet() -> Fernet:
-    digest = hashlib.sha256(get_settings().app_secret.encode("utf-8")).digest()
-    return Fernet(base64.urlsafe_b64encode(digest))
+    return credential_key(get_settings().app_secret)
 
 
 def encrypt_secret(value: str) -> str:
@@ -286,7 +285,10 @@ def decrypt_secret(value: str) -> str:
     if not value:
         return ""
     try:
-        return _fernet().decrypt(value.encode("ascii")).decode("utf-8")
+        keys = [_fernet()]
+        if old := previous_key():
+            keys.append(credential_key(old[0]))
+        return MultiFernet(keys).decrypt(value.encode("ascii")).decode("utf-8")
     except (InvalidToken, ValueError):
         return ""
 
@@ -316,12 +318,15 @@ def current_user(request: Request, db: Session) -> User | None:
     supplied = str(request.session.get("auth_marker", ""))
     expected = session_auth_marker(user)
     if not supplied or not hmac.compare_digest(supplied, expected):
-        request.session.clear()
-        return None
+        old = previous_key()
+        if not old or not hmac.compare_digest(supplied, session_auth_marker(user, old[0])):
+            request.session.clear()
+            return None
+        request.session["auth_marker"] = expected
     return user
 
 
-def session_auth_marker(user: User) -> str:
+def session_auth_marker(user: User, secret: str | None = None) -> str:
     """Bind a signed session to security-sensitive account state.
 
     Password, OIDC identity, role and active-state changes invalidate every
@@ -339,7 +344,7 @@ def session_auth_marker(user: User) -> str:
         )
     )
     return hmac.new(
-        get_settings().app_secret.encode("utf-8"),
+        (secret or get_settings().app_secret).encode("utf-8"),
         material.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
@@ -375,6 +380,10 @@ def bootstrap_admin(db: Session) -> User | None:
     settings = get_settings()
     if db.scalar(select(User.id).limit(1)):
         return None
+    if settings.session_https_only and password_policy_error(
+        settings.admin_password, settings.registration_min_password_length
+    ):
+        raise RuntimeError("首次部署前请设置符合密码策略的管理员初始密码")
     user = User(
         username=settings.admin_username,
         email=settings.admin_email,

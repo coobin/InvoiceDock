@@ -4,7 +4,7 @@ from functools import lru_cache
 from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 
-from pydantic import ValidationInfo, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     # Only requests received directly from these proxy IPs/networks may supply
     # X-Forwarded-For. Keep empty when the application is exposed directly.
     trusted_proxy_ips: str = ""
+    origin_token: str = Field(default="", repr=False)
+    session_transition_file: Path | None = None
 
     admin_username: str = "admin"
     admin_password: str = "change-me-now"
@@ -55,6 +57,18 @@ class Settings(BaseSettings):
     # 逗号分隔的预设通用邀请码（例如 "DEMO-2026,INVOICE-VIP"）
     registration_invite_codes: str = ""
 
+    def check_deployment(self) -> None:
+        from urllib.parse import urlsplit
+
+        host = urlsplit(self.app_base_url).hostname
+        if host not in {"localhost", "127.0.0.1", "::1"} or self.origin_token:
+            if not host or not self.app_base_url.startswith("https://") or not self.session_https_only:
+                raise RuntimeError("外部部署须启用 HTTPS 和安全会话 Cookie")
+            if len(self.app_secret.strip()) < 32 or self.app_secret.startswith("development-only"):
+                raise RuntimeError("外部部署须设置独立的强应用密钥")
+        if self.origin_token and (len(self.origin_token) < 32 or not self.origin_token.isascii()):
+            raise RuntimeError("代理校验密钥格式错误")
+
     @property
     def github_enabled(self) -> bool:
         return bool(self.github_client_id.strip() and self.github_client_secret.strip())
@@ -72,6 +86,7 @@ class Settings(BaseSettings):
     max_user_daily_upload_files: int = 200
     max_user_daily_ocr: int = 200
     max_user_daily_llm: int = 100
+    max_daily_tax_verifications: int = Field(default=0, ge=0, le=1_000_000)
     max_concurrent_jobs_per_user: int = 2
     max_concurrent_processing_jobs: int = 4
     max_archive_files: int = 30

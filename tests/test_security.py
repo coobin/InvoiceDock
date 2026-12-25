@@ -139,3 +139,94 @@ def test_rotating_session_version_invalidates_existing_session(monkeypatch):
         db.commit()
         assert current_user(request, db) is None
         assert request.session == {}
+
+
+async def test_origin_guard_rejects_direct_requests_and_allows_approved_proxy(monkeypatch):
+    import httpx
+
+    from app import main
+
+    monkeypatch.setattr(main.settings, "origin_token", "synthetic-" * 4)
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
+        assert (await client.get("/admin")).status_code == 403
+        proxied = await client.get("/admin", headers={"X-InvoiceDock-Origin": "synthetic-" * 4})
+        assert proxied.status_code == 200
+        assert "synthetic-" not in proxied.text
+
+
+def test_key_transition_reissues_once_and_fails_closed(tmp_path, monkeypatch):
+    import json
+    import time
+
+    import pytest
+    from itsdangerous import BadSignature, TimestampSigner
+
+    from app import key_rotation
+    from app.config import Settings
+
+    path = tmp_path / "previous.json"
+    old = "old-synthetic-" * 4
+    new = "new-synthetic-" * 4
+    path.write_text(json.dumps({"retired": int(time.time()), "secret": old}))
+    cfg = Settings(_env_file=None, app_secret=old, session_transition_file=str(path))
+    monkeypatch.setattr(security, "get_settings", lambda: cfg)
+    monkeypatch.setattr(key_rotation, "get_settings", lambda: cfg)
+    db = Session(create_engine("sqlite:///:memory:"), expire_on_commit=False)
+    Base.metadata.create_all(db.bind)
+    user = User(username="returning", email="returning@example.com")
+    db.add(user)
+    db.commit()
+    request = _request("127.0.0.1")
+    security.start_user_session(request, user)
+    legacy_session = request.session.copy()
+    original = security.encrypt_secret("synthetic-mail")
+    signed = TimestampSigner(old).sign(b"test")
+    cfg.app_secret = new
+    signer = key_rotation.TransitionSigner(new)
+    assert signer.unsign(signed, max_age=43200) == b"test"
+    assert security.decrypt_secret(original) == "synthetic-mail"
+    assert current_user(request, db) is user
+    assert request.session != legacy_session
+    assert request.session["auth_marker"] == session_auth_marker(user)
+    rotate_user_sessions(user)
+    request.scope["session"] = legacy_session.copy()
+    assert current_user(request, db) is None
+    path.write_text(json.dumps({"retired": int(time.time()) - 43220, "secret": old}))
+    with pytest.raises(BadSignature):
+        signer.unsign(signed, max_age=43200)
+    assert security.decrypt_secret(original) == ""
+    db.close()
+
+
+def test_credential_migration_rollback_and_idempotence():
+    import sqlite3
+
+    import pytest
+    from cryptography.fernet import InvalidToken
+
+    from app.key_rotation import credential_key, reencrypt
+
+    old, new = "old-synthetic-" * 4, "new-synthetic-" * 4
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE mailboxes (password_encrypted TEXT);
+        CREATE TABLE app_settings(value TEXT, encrypted BOOLEAN);
+        CREATE TABLE user_integrations(value TEXT, encrypted BOOLEAN);
+    """)
+    token = credential_key(old).encrypt(b"mail").decode()
+    conn.execute("INSERT INTO mailboxes VALUES (?)", (token,))
+    conn.execute("INSERT INTO app_settings VALUES ('unchanged', 0)")
+    conn.execute("INSERT INTO user_integrations VALUES ('broken', 1)")
+    conn.commit()
+    with pytest.raises(InvalidToken):
+        reencrypt(conn, old, new)
+    assert conn.execute("SELECT password_encrypted FROM mailboxes").fetchone()[0] == token
+    conn.execute("UPDATE user_integrations SET value=?", (token,))
+    conn.commit()
+    assert reencrypt(conn, old, new) == 2
+    assert reencrypt(conn, old, new) == 0
+    assert conn.execute("SELECT value FROM app_settings").fetchone()[0] == "unchanged"
+    rotated = conn.execute("SELECT password_encrypted FROM mailboxes").fetchone()[0]
+    assert credential_key(new).decrypt(rotated.encode()) == b"mail"
+    conn.close()

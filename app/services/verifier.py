@@ -595,7 +595,10 @@ def _reserve_provider_call(db, invoice: Invoice, provider: str) -> tuple[bool, s
     allowed, used, limit = reserve_tax_verification(db, invoice.owner_id)
     if allowed:
         return True, ""
-    message = f"该用户今日税务验票已达到 {limit} 次上限"
+    message = (
+        f"该用户今日税务验票已达到 {limit} 次上限" if used >= limit
+        else "今日共享查验额度已用完，请稍后重试或联系管理员"
+    )
     db.add(
         JobLog(
             user_id=invoice.owner_id,

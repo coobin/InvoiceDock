@@ -24,6 +24,8 @@ def oidc_settings(monkeypatch):
         main,
         "settings",
         SimpleNamespace(
+            registration_enabled=True,
+            invite_required=False,
             oidc_issuer="https://id.example.com",
             oidc_domains={"example.com"},
             oidc_group_claim="groups",

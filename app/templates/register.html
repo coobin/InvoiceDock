@@ -18,7 +18,7 @@
       <span class="ticket-label">工作台通行证</span>
       <h2>注册账号</h2>
       <p class="muted">使用邮箱和密码创建普通成员账号；密码经 Argon2 加密存储，本系统不存储明文。</p>
-      {% if google_enabled or github_enabled %}
+      {% if not invite_required and (google_enabled or github_enabled) %}
       <div class="oauth-login-panel">
         {% if github_enabled %}
         <a href="/auth/github/login?next={{ next_path }}" class="button wide oauth-button oauth-github">

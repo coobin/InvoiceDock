@@ -32,13 +32,13 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from starlette.middleware.sessions import SessionMiddleware
 from webauthn import options_to_json
 from webauthn.helpers import bytes_to_base64url
 
 from app import __version__
 from app.config import get_settings
 from app.db import SessionLocal, get_db, init_db
+from app.key_rotation import SESSION_SECONDS, RotatingSessions
 from app.models import (
     AuditLog,
     ExpenseItem,
@@ -111,6 +111,7 @@ from app.services.quota_service import (
     get_tax_verify_daily_limit,
     get_tax_verify_usage,
     set_tax_verify_daily_limit,
+    tax_budget_status,
 )
 from app.services.settings_service import (
     INTEGRATION_KEYS,
@@ -137,6 +138,9 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger(__name__)
+# Outbound URLs may carry signed links, notification keys or OAuth parameters.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 MAX_EXPORT_FILES = 500
 MAX_EXPORT_BYTES = 512 * 1024 * 1024
 scheduler = BackgroundScheduler(timezone=settings.tz)
@@ -244,6 +248,7 @@ async def _oidc_userinfo(token: dict) -> dict:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    settings.check_deployment()
     for directory in (settings.data_dir, settings.upload_dir, settings.preview_dir, settings.export_dir):
         directory.mkdir(parents=True, exist_ok=True)
     init_db()
@@ -290,10 +295,10 @@ app = FastAPI(
 )
 app.state.mail_interval = settings.mail_scan_interval_minutes
 app.add_middleware(
-    SessionMiddleware,
+    RotatingSessions,
     secret_key=settings.app_secret,
     session_cookie="invoicedock_session",
-    max_age=12 * 60 * 60,
+    max_age=SESSION_SECONDS,
     same_site="lax",
     https_only=settings.session_https_only,
 )
@@ -303,7 +308,19 @@ templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):  # type: ignore[no-untyped-def]
+    if settings.origin_token:
+        supplied = request.headers.getlist("x-invoicedock-origin")
+        if len(supplied) != 1 or not secrets.compare_digest(
+            supplied[0].encode(), settings.origin_token.encode()
+        ):
+            return Response(status_code=403, headers={"Cache-Control": "no-store"})
+        request.scope["headers"] = [
+            (k, v) for k, v in request.scope["headers"] if k.lower() != b"x-invoicedock-origin"
+        ]
     response = await call_next(request)
+    route = request.scope.get("route")
+    if request.url.path != "/healthz":
+        logger.info("HTTP %s %s %d", request.method, getattr(route, "path", "-"), response.status_code)
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
         "form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -671,15 +688,6 @@ async def register_submit(
         flash(request, "注册尝试过于频繁，请稍后再试", "error")
         return RedirectResponse("/register", status_code=303)
 
-    # 注册邀请码校验
-    invite_source = None
-    if is_invite_code_required():
-        invite_code = str(form.get("invite_code", "")).strip()
-        valid, reason = validate_and_consume_invite_code(db, invite_code)
-        if not valid:
-            flash(request, reason, "error")
-            return RedirectResponse("/register", status_code=303)
-        invite_source = reason
     email = str(form.get("email", "")).strip().lower()
     display_name = str(form.get("display_name", "")).strip()
     password = str(form.get("password", ""))
@@ -712,6 +720,15 @@ async def register_submit(
     if existing:
         flash(request, "该邮箱已注册，请直接登录", "error")
         return RedirectResponse("/register", status_code=303)
+    # 邀请码与新账号在同一个事务中提交。
+    invite_source = None
+    if is_invite_code_required():
+        invite_code = str(form.get("invite_code", "")).strip()
+        valid, reason = validate_and_consume_invite_code(db, invite_code, commit=False)
+        if not valid:
+            flash(request, reason, "error")
+            return RedirectResponse("/register", status_code=303)
+        invite_source = reason
     user = User(
         username=email,
         email=email,
@@ -831,6 +848,8 @@ def _oidc_user_for_claims(db: Session, claims: dict) -> tuple[User, bool]:
         db.commit()
         return user, False
 
+    if not settings.registration_enabled or settings.invite_required:
+        raise OIDCLoginDenied("暂不开放单点登录自动创建账号，请联系管理员", "registration_closed")
     preferred = str(claims.get("preferred_username") or "").strip()
     raw_email = str(claims.get("email") or "").strip().lower()
     if not verified_email and ("@" in preferred or preferred.casefold() == raw_email.casefold()):
@@ -1004,11 +1023,15 @@ def _oauth_user_for_provider(
                 )
             if not existing.active:
                 raise OAuthLoginDenied("该账号已停用，请联系管理员", "inactive")
-            existing.oidc_subject = oidc_subject
-            if not existing.display_name and name:
-                existing.display_name = name[:160]
-            db.commit()
-            return existing, False
+            raise OAuthLoginDenied(
+                "该邮箱已有账号，请使用原登录方式。系统不会自动关联账号。",
+                "local_email_conflict",
+            )
+
+    if not settings.registration_enabled:
+        raise OAuthLoginDenied("已关闭新用户注册，请使用已有账号登录", "registration_closed")
+    if settings.invite_required:
+        raise OAuthLoginDenied("新用户请凭邀请码在邮箱注册页创建账号", "invite_required")
 
     pref = str(preferred_username or "").strip()
     if pref and is_reserved_username(pref):
@@ -1026,7 +1049,7 @@ def _oauth_user_for_provider(
     display_name = (name or pref or username)[:160]
     user = User(
         username=username,
-        email=clean_email or None,
+        email=clean_email,
         display_name=display_name,
         oidc_subject=oidc_subject,
         role="member",
@@ -1054,7 +1077,7 @@ async def google_login(request: Request):
     try:
         response = await oauth.google.authorize_redirect(request, redirect_uri)
     except Exception as exc:
-        logger.exception("Google OAuth login error: %s", exc)
+        logger.warning("Google OAuth login error: %s", type(exc).__name__)
         flash(request, "发起 Google 登录失败，请稍后重试", "error")
         return RedirectResponse("/admin", status_code=303)
     match = re.search(r"state=([^&]+)", response.headers.get("location", ""))
@@ -1100,7 +1123,7 @@ async def google_callback(
         flash(request, f"Google 登录失败：{exc.error}", "error")
         return RedirectResponse("/admin", status_code=303)
     except Exception as exc:
-        logger.exception("Google OAuth callback error: %s", exc)
+        logger.warning("Google OAuth callback error: %s", type(exc).__name__)
         record_audit(
             db,
             request,
@@ -1181,7 +1204,7 @@ async def github_login(request: Request):
     try:
         response = await oauth.github.authorize_redirect(request, redirect_uri)
     except Exception as exc:
-        logger.exception("GitHub OAuth login error: %s", exc)
+        logger.warning("GitHub OAuth login error: %s", type(exc).__name__)
         flash(request, "发起 GitHub 登录失败，请稍后重试", "error")
         return RedirectResponse("/admin", status_code=303)
     match = re.search(r"state=([^&]+)", response.headers.get("location", ""))
@@ -1238,24 +1261,19 @@ async def github_callback(
     subject_id = str(gh_user.get("id") or "")
     preferred_username = str(gh_user.get("login") or "")
     name = str(gh_user.get("name") or preferred_username or "")
-    email = str(gh_user.get("email") or "").strip()
-
-    if not email:
-        try:
-            resp_emails = await oauth.github.get("user/emails", token=token)
-            emails_data = resp_emails.json()
-            if isinstance(emails_data, list):
-                for item in emails_data:
-                    if item.get("primary") and item.get("verified"):
-                        email = str(item.get("email") or "").strip()
-                        break
-                if not email:
-                    for item in emails_data:
-                        if item.get("verified"):
-                            email = str(item.get("email") or "").strip()
-                            break
-        except Exception:
-            pass
+    email = ""
+    # Only verified addresses from the authenticated email endpoint are attributes.
+    # A returning user signs in by provider ID even when email access is unavailable.
+    try:
+        resp_emails = await oauth.github.get("user/emails", token=token)
+        emails_data = resp_emails.json()
+        if isinstance(emails_data, list):
+            verified = [item for item in emails_data if item.get("verified") is True]
+            if verified:
+                primary = next((item for item in verified if item.get("primary")), verified[0])
+                email = str(primary.get("email") or "").strip()
+    except (httpx.HTTPError, ValueError, AttributeError, OAuthError):
+        logger.warning("GitHub 未返回已验证邮箱")
 
     try:
         user, created_user = _oauth_user_for_provider(
@@ -2063,6 +2081,7 @@ def integrations_page(request: Request, db: Session = Depends(get_db)):
         context(request, user, page="integrations", values=values, field_values=field_values,
                 custom=custom, env_keys=env_keys, is_admin=is_admin, verify_mode_text=verify_mode_text,
                 bark=bark, tax_verify_daily_limit=tax_verify_daily_limit,
+                tax_budget=tax_budget_status(db) if is_admin else (0, 0),
                 user_tax_verify_enabled=user_tax_verify_enabled, oidc={
             "enabled": oidc_enabled(db), "toggle": as_bool(get_value(db, OIDC_TOGGLE_KEY, "true" if settings.oidc_enabled else "false")),
             "issuer": settings.oidc_issuer, "client_id": settings.oidc_client_id,
@@ -3042,7 +3061,6 @@ async def delete_expense(expense_id: str, request: Request, db: Session = Depend
 async def passkey_register_options(request: Request, db: Session = Depends(get_db)):
     user = require_page_user(request, db)
     rp_id = get_rp_id(request)
-    logger.info("passkey_register_options: rp_id=%s host=%s x-forwarded-host=%s origin=%s", rp_id, request.headers.get("host"), request.headers.get("x-forwarded-host"), request.headers.get("origin"))
     existing_passkeys = list(db.scalars(select(UserPasskey).where(UserPasskey.user_id == user.id)).all())
     options = generate_reg_options(user, rp_id, existing_passkeys)
     request.session["passkey_reg_challenge"] = bytes_to_base64url(options.challenge)
@@ -3063,7 +3081,6 @@ async def passkey_register_verify(request: Request, db: Session = Depends(get_db
 
     rp_id = get_rp_id(request)
     origins = get_origins(request)
-    logger.info("passkey_register_verify: rp_id=%s origins=%s data_id=%s", rp_id, origins, data.get("id"))
 
     try:
         verification = verify_reg_response(data, expected_challenge, rp_id, origins)
@@ -3093,7 +3110,6 @@ async def passkey_register_verify(request: Request, db: Session = Depends(get_db
 @app.post("/auth/passkey/login/options")
 async def passkey_login_options(request: Request):
     rp_id = get_rp_id(request)
-    logger.info("passkey_login_options: rp_id=%s host=%s x-forwarded-host=%s origin=%s", rp_id, request.headers.get("host"), request.headers.get("x-forwarded-host"), request.headers.get("origin"))
     options = generate_auth_options(rp_id)
     request.session["passkey_auth_challenge"] = bytes_to_base64url(options.challenge)
     return Response(options_to_json(options), media_type="application/json")

@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -126,6 +126,17 @@ def get_tax_verify_usage(
     )
 
 
+def _total_daily_calls(day: str):
+    return select(func.coalesce(func.sum(TaxVerificationUsage.count), 0)).where(
+        TaxVerificationUsage.usage_date == day
+    )
+
+
+def tax_budget_status(db: Session) -> tuple[int, int]:
+    limit = getattr(get_settings(), "max_daily_tax_verifications", 0)
+    return (int(db.scalar(_total_daily_calls(_today())) or 0), limit)
+
+
 def reserve_tax_verification(
     db: Session,
     user_id: str | None,
@@ -141,11 +152,17 @@ def reserve_tax_verification(
         return True, 0, limit
 
     day = usage_date or _today()
-    statement = sqlite_insert(TaxVerificationUsage).values(
-        user_id=user_id,
-        usage_date=day,
-        count=1,
-        updated_at=utcnow(),
+    budget = getattr(get_settings(), "max_daily_tax_verifications", 0)
+    # The aggregate check and the per-owner upsert share a single SQLite
+    # write statement. Concurrent requests cannot take the same remaining slot.
+    now = utcnow()
+    reservation = select(literal(user_id), literal(day), literal(1), literal(now))
+    if budget:
+        reservation = reservation.where(_total_daily_calls(day).scalar_subquery() < budget)
+    else:
+        reservation = reservation.where(literal(True))
+    statement = sqlite_insert(TaxVerificationUsage).from_select(
+        ["user_id", "usage_date", "count", "updated_at"], reservation
     )
     statement = statement.on_conflict_do_update(
         index_elements=["user_id", "usage_date"],
